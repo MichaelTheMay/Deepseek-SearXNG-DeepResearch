@@ -1,0 +1,70 @@
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: deep-research-searxng
+    ports:
+      - "8888:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8888/
+    depends_on:
+      - valkey
+    restart: unless-stopped
+    networks:
+      - deep-research
+
+  # Second SearXNG instance for parallel workloads.
+  # Enable with: docker compose --profile multi-search up -d
+  # Then set: DR_SEARXNG_URLS=http://localhost:8888,http://localhost:8889
+  searxng-2:
+    image: searxng/searxng:latest
+    container_name: deep-research-searxng-2
+    profiles:
+      - multi-search
+    ports:
+      - "8889:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8889/
+    depends_on:
+      - valkey
+    restart: unless-stopped
+    networks:
+      - deep-research
+
+  # Third SearXNG instance for heavy parallel workloads.
+  searxng-3:
+    image: searxng/searxng:latest
+    container_name: deep-research-searxng-3
+    profiles:
+      - multi-search
+    ports:
+      - "8890:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8890/
+    depends_on:
+      - valkey
+    restart: unless-stopped
+    networks:
+      - deep-research
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: deep-research-valkey
+    command: valkey-server --save 30 1 --loglevel warning
+    volumes:
+      - valkey-data:/data
+    restart: unless-stopped
+    networks:
+      - deep-research
+
+networks:
+  deep-research:
+    driver: bridge
+
+volumes:
+  valkey-data:
