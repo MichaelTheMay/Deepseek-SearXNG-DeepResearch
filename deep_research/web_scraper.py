@@ -121,17 +121,80 @@ def chunk_content(text: str, max_tokens: int, chars_per_token: int = 4) -> str:
 
 
 class WebScraper:
+    # Status codes that indicate transient failures worth retrying
+    _RETRYABLE_STATUS_CODES = {429, 503, 502, 500}
+    _MAX_RETRIES = 3
+    _BACKOFF_DELAYS = (1, 2, 4)
+    # DNS error indicators that make a ConnectError permanent
+    _DNS_ERROR_MARKERS = ("Name or service not known", "getaddrinfo failed",
+                          "nodename nor servname", "No address associated")
+
     def __init__(self):
         self._semaphore = asyncio.Semaphore(settings.scraper_concurrency)
         self.timeout = settings.scraper_timeout
 
-    async def scrape_url(self, url: str) -> ScrapedContent:
-        async with self._semaphore:
-            return await self._do_scrape(url)
+    # ------------------------------------------------------------------
+    # Error classification (4A: single classifier returning both fields)
+    # ------------------------------------------------------------------
 
-    async def _do_scrape(self, url: str) -> ScrapedContent:
-        # Per-domain throttle to avoid triggering rate limits
+    @staticmethod
+    def _classify_error(exc: Exception) -> tuple[bool, str]:
+        """Classify an exception as retryable or permanent.
+
+        Returns (retryable, human_readable_message).
+        """
+        # --- HTTP status errors ---
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code
+            retryable = code in WebScraper._RETRYABLE_STATUS_CODES
+            return retryable, f"HTTP {code}"
+
+        # --- Connection errors (3A: carve out DNS as permanent) ---
+        if isinstance(exc, httpx.ConnectError):
+            msg = str(exc)
+            for marker in WebScraper._DNS_ERROR_MARKERS:
+                if marker in msg:
+                    return False, "DNS resolution failed"
+            return True, f"connection error: {msg}"
+
+        # --- Timeouts are always transient ---
+        if isinstance(exc, (httpx.TimeoutException, httpx.PoolTimeout,
+                            asyncio.TimeoutError)):
+            return True, f"timeout: {exc}"
+
+        # --- Protocol / read errors are transient ---
+        if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+            return True, str(exc)
+
+        # --- Unsupported protocol is permanent ---
+        if isinstance(exc, httpx.UnsupportedProtocol):
+            return False, "unsupported protocol"
+
+        # --- Generic OS errors ---
+        if isinstance(exc, OSError):
+            msg = str(exc)
+            for marker in WebScraper._DNS_ERROR_MARKERS:
+                if marker in msg:
+                    return False, "DNS resolution failed"
+            return False, f"OS error: {msg}"
+
+        # --- Anything else is permanent ---
+        return False, str(exc)
+
+    # ------------------------------------------------------------------
+    # HTML fetching with retry (2A: client outside loop, 8A: throttle
+    # only on first attempt, 5: log every failed attempt)
+    # ------------------------------------------------------------------
+
+    async def _fetch_html(self, url: str) -> str:
+        """Fetch HTML with retry and exponential backoff for transient errors.
+
+        Raises the underlying exception on permanent failure.
+        """
         from deep_research.rate_limiter import get_domain_throttler
+
+        # 8A: throttle once before the first attempt — backoff provides
+        # spacing for retries so we don't add domain delay again.
         await get_domain_throttler().wait_for_domain(url)
 
         headers = {
@@ -139,18 +202,66 @@ class WebScraper:
                           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
+        last_exc: Exception | None = None
+
+        # 2A: single client for all retry attempts — reuses TCP connection
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            follow_redirects=True,
+            headers=headers,
+        ) as client:
+            for attempt in range(1, self._MAX_RETRIES + 1):
+                try:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    return resp.text
+                except Exception as exc:
+                    last_exc = exc
+                    retryable, msg = self._classify_error(exc)
+                    if not retryable:
+                        raise  # Permanent — don't retry
+
+                    # 5: log every failed attempt, only mention backoff if retrying
+                    if attempt < self._MAX_RETRIES:
+                        delay = self._BACKOFF_DELAYS[attempt - 1]
+                        console.print(
+                            f"[dim]Attempt {attempt}/{self._MAX_RETRIES} failed for "
+                            f"{url} ({msg}), retrying in {delay}s[/dim]"
+                        )
+                        # 1B: release semaphore during backoff sleep
+                        self._semaphore.release()
+                        try:
+                            await asyncio.sleep(delay)
+                        finally:
+                            await self._semaphore.acquire()
+                    else:
+                        console.print(
+                            f"[dim]Attempt {attempt}/{self._MAX_RETRIES} failed for "
+                            f"{url} ({msg}), no retries left[/dim]"
+                        )
+
+        # All retries exhausted
+        raise last_exc  # type: ignore[misc]
+
+    # ------------------------------------------------------------------
+    # Scraping orchestration
+    # ------------------------------------------------------------------
+
+    async def scrape_url(self, url: str) -> ScrapedContent:
+        async with self._semaphore:
+            return await self._do_scrape(url)
+
+    async def _do_scrape(self, url: str) -> ScrapedContent:
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout,
-                follow_redirects=True,
-                headers=headers,
-            ) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                html = resp.text
-        except Exception as e:
-            console.print(f"[dim]Fetch failed: {url} — {e}[/dim]")
-            return ScrapedContent(url=url)
+            html = await self._fetch_html(url)
+        except Exception as exc:
+            retryable, msg = self._classify_error(exc)
+            if retryable:
+                error_msg = f"transient failure after {self._MAX_RETRIES} retries: {msg}"
+            else:
+                error_msg = msg
+            console.print(f"[dim]Fetch failed: {url} — {error_msg}[/dim]")
+            return ScrapedContent(url=url, error=error_msg)
 
         title = _extract_title(html)
 
@@ -186,5 +297,14 @@ class WebScraper:
     async def scrape_many(self, urls: list[str]) -> list[ScrapedContent]:
         tasks = [self.scrape_url(u) for u in urls]
         results = await asyncio.gather(*tasks)
-        # Only return successful extractions
-        return [r for r in results if r.extraction_method != ExtractionMethod.FAILED]
+        successful = [r for r in results if r.extraction_method != ExtractionMethod.FAILED]
+
+        # 7A: warn when all scrapes failed so callers know it's not just "no content"
+        if urls and not successful:
+            failed_errors = [r.error for r in results if r.error]
+            console.print(
+                f"[yellow]Warning: all {len(urls)} URLs failed scraping. "
+                f"Errors: {failed_errors[:3]}{'...' if len(failed_errors) > 3 else ''}[/yellow]"
+            )
+
+        return successful
