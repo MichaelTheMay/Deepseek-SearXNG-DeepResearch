@@ -45,6 +45,7 @@ class ScrapedContent(BaseModel):
     content: str = ""
     extraction_method: ExtractionMethod = ExtractionMethod.FAILED
     content_length: int = 0
+    error: str = ""
 
 
 # --- Knowledge ---
